@@ -437,12 +437,16 @@ function New-RecThumbnail {
         $scales = @(); $layout = @(); $ins = @()
         for ($i = 0; $i -lt $n; $i++) {
             $t = [math]::Round(($i + 0.5) * $total / $n, 2)
-            $ffArgs += @('-ss', "$t", '-i', $TsPath)
+            # ウォームアップ: 目標の2秒手前からデコードを始め、trim で目標まで進める。
+            # シーク直後の GOP は参照不足でエラー隠蔽ノイズになることがあるため (2026-11-29 実測)
+            $seek = [math]::Max(0, $t - 2)
+            $skip = [math]::Round($t - $seek, 2)
+            $ffArgs += @('-ss', "$seek", '-i', $TsPath)
             # 各マスの左下に、そのフレームの再生時間を表示する
             $tsSpan = [TimeSpan]::FromSeconds($t)
             if ($total -ge 3600) { $tsText = $tsSpan.ToString('h\:mm\:ss') } else { $tsText = $tsSpan.ToString('mm\:ss') }
             $tsEsc = $tsText -replace ':', '\:'
-            $scales += "[$i`:v]yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$tsEsc':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5[s$i]"
+            $scales += "[$i`:v]trim=start=$skip,setpts=PTS-STARTPTS,yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$tsEsc':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5[s$i]"
             $layout += ("{0}_{1}" -f (($i % $grid) * $w), ([math]::Floor($i / $grid) * $h))
             $ins += "[s$i]"
         }
