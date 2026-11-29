@@ -398,7 +398,6 @@ function Debug-Print {
 
 function New-RecThumbnail {
     # 録画TSから等間隔サンプリングのタイル画像を生成し、一時ファイルのパスを返す。失敗時は $null
-    # ffmpeg 1回の実行で完結する (中間の個別フレーム画像は作らない)
     param([string]$TsPath)
     if (-not $ENABLE_REC_THUMBNAIL) { return $null }
     if (-not $TsPath -or -not (Test-Path -LiteralPath $TsPath)) { return $null }
@@ -407,16 +406,39 @@ function New-RecThumbnail {
         return $null
     }
     $tmp = Join-Path $env:TEMP ("edcb_thumb_{0}.jpg" -f [guid]::NewGuid().ToString('N'))
+    $cellTmps = @()
+    # ffmpeg を1回実行するヘルパー。成功したら $true を返す
+    # stderr は非同期で読み捨てる (溜めるとパイプが詰まって ffmpeg が止まる)
+    $runFfmpeg = {
+        param([string[]]$FfArgs, [int]$TimeoutMs)
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $FFMPEG_PATH
+        $psi.Arguments = ($FfArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        $errRead = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            return $false
+        }
+        try { $errRead.Wait(3000) | Out-Null } catch {}
+        return ($proc.ExitCode -eq 0)
+    }
     try {
-        # 総再生時間を取得
-        $durLine = (& $FFMPEG_PATH -hide_banner -i $TsPath 2>&1 | Select-String 'Duration: ' | Select-Object -First 1).Line
-        $m = [regex]::Match([string]$durLine, 'Duration: (\d+):(\d+):([\d.]+)')
+        # 総再生時間と fps を取得
+        $infoText = (& $FFMPEG_PATH -hide_banner -i $TsPath 2>&1 | Out-String)
+        $m = [regex]::Match($infoText, 'Duration: (\d+):(\d+):([\d.]+)')
         if (-not $m.Success) {
             Debug-Print "⚠️ サムネイル: Duration を取得できませんでした"
             return $null
         }
         $total = [int]$m.Groups[1].Value * 3600 + [int]$m.Groups[2].Value * 60 + [double]$m.Groups[3].Value
         if ($total -le 0) { return $null }
+        $fps = 29.97
+        $fm = [regex]::Match($infoText, '(\d+(?:\.\d+)?) fps')
+        if ($fm.Success) { $fps = [double]$fm.Groups[1].Value }
 
         # 録画時間に合わせてグリッドを変える (短い録画でサムネが密になりすぎないように)。上限は config の THUMB_COLS/ROWS
         $gridMax = [math]::Min($THUMB_COLS, $THUMB_ROWS)
@@ -433,58 +455,121 @@ function New-RecThumbnail {
         if ($grid -le 2) { $w = 640 } elseif ($grid -eq 3) { $w = 512 }
         $h = [int]($w * 9 / 16)
         $fontSize = [math]::Max(14, [int]($h * 0.075))
-        $ffArgs = @('-y', '-v', 'error')
-        $scales = @(); $layout = @(); $ins = @()
+        # サンプリング時刻 (全マス分) と、各マスの左下に出す再生時間ラベル
+        $times = @(); $labels = @()
         for ($i = 0; $i -lt $n; $i++) {
             $t = [math]::Round(($i + 0.5) * $total / $n, 2)
-            # ウォームアップ: 目標の2秒手前からデコードを始め、trim で目標まで進める。
-            # シーク直後の GOP は参照不足でエラー隠蔽ノイズになることがあるため (2026-11-29 実測)
-            $seek = [math]::Max(0, $t - 2)
-            $skip = [math]::Round($t - $seek, 2)
-            $ffArgs += @('-ss', "$seek", '-i', $TsPath)
-            # 各マスの左下に、そのフレームの再生時間を表示する
+            $times += $t
             $tsSpan = [TimeSpan]::FromSeconds($t)
             if ($total -ge 3600) { $tsText = $tsSpan.ToString('h\:mm\:ss') } else { $tsText = $tsSpan.ToString('mm\:ss') }
-            $tsEsc = $tsText -replace ':', '\:'
-            $scales += "[$i`:v]trim=start=$skip,setpts=PTS-STARTPTS,yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$tsEsc':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5[s$i]"
-            $layout += ("{0}_{1}" -f (($i % $grid) * $w), ([math]::Floor($i / $grid) * $h))
-            $ins += "[s$i]"
+            $labels += ($tsText -replace ':', '\:')
         }
-        $fc = ($scales -join ';') + ';' + ($ins -join '') + "xstack=inputs=$n`:layout=" + ($layout -join '|') + '[out]'
-        $ffArgs += @('-filter_complex', $fc, '-map', '[out]', '-frames:v', '1', '-q:v', '3', $tmp)
+        $layout = @()
+        for ($i = 0; $i -lt $n; $i++) { $layout += ("{0}_{1}" -f (($i % $grid) * $w), ([math]::Floor($i / $grid) * $h)) }
 
-        # 60秒でタイムアウト (通知全体を止めないため)
-        $psi = [Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $FFMPEG_PATH
-        $psi.Arguments = ($ffArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardError = $true
-        $proc = [Diagnostics.Process]::Start($psi)
-        # stderr は非同期で読み捨てる (溜めるとパイプが詰まって ffmpeg が止まる)
-        $errRead = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(60000)) {
-            try { $proc.Kill() } catch {}
-            Debug-Print "⚠️ サムネイル: ffmpeg がタイムアウトしました"
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            return $null
+        # シーク健全性チェック: 最後のマスの時刻へ -copyts で実際にシークし、着地したフレームの
+        # pts が目標と大きくずれていないか、また短時間で着地できるかを確認する。
+        # TS の構造によっては ffmpeg の通常シークが全位置で先頭付近に潰れるファイルがあり
+        # (2026-11-29 福岡の TNC 録画で実測: 4.3.1 / 4.4.1 / 9.1 の全バージョンで再現し、
+        # ストリームコピーのリマックスでも直らない)、-copyts でも着地までファイル先頭から
+        # デコードし続ける場合がある。ずれている/遅い場合は逐次デコードのフォールバックで生成する
+        $seekBroken = $false
+        try {
+            $pt = $times[$n - 1]
+            $probeArgs = @('-v', 'info', '-ss', "$pt", '-i', $TsPath, '-copyts', '-vf', 'showinfo', '-frames:v', '1', '-f', 'null', '-')
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $FFMPEG_PATH
+            $psi.Arguments = ($probeArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardError = $true
+            $probeProc = [Diagnostics.Process]::Start($psi)
+            $probeErr = $probeProc.StandardError.ReadToEndAsync()
+            if (-not $probeProc.WaitForExit(10000)) {
+                try { $probeProc.Kill() } catch {}
+                $seekBroken = $true
+            } else {
+                try { $probeErr.Wait(3000) | Out-Null } catch {}
+                $probeOut = ''
+                try { $probeOut = [string]$probeErr.Result } catch {}
+                $sm = [regex]::Match($probeOut, 'start: ([0-9.]+)')
+                $pm = [regex]::Match($probeOut, 'pts_time:([0-9.]+)')
+                if ($sm.Success -and $pm.Success) {
+                    $landed = ([double]$pm.Groups[1].Value) - ([double]$sm.Groups[1].Value)
+                    if ([math]::Abs($landed - $pt) -gt 10) { $seekBroken = $true }
+                }
+            }
+        } catch {}
+
+        $done = $false
+        if (-not $seekBroken) {
+            # 高速パス: マスごとに -copyts シークで1枚ずつ抜き、最後に xstack で並べる。
+            # ウォームアップ: 目標の2秒手前からデコードし、フレーム数で数えて目標フレームを取る。
+            # シーク直後の GOP は参照不足でエラー隠蔽ノイズになることがあるため (2026-11-29 実測)
+            try {
+                $grabOk = $true
+                for ($i = 0; $i -lt $n; $i++) {
+                    $t = $times[$i]
+                    $seek = [math]::Max(0, $t - 2)
+                    $skipF = [int][math]::Round(($t - $seek) * $fps)
+                    $cell = Join-Path $env:TEMP ("edcb_cell_{0}.jpg" -f [guid]::NewGuid().ToString('N'))
+                    $cellTmps += $cell
+                    $vf = "select='gte(n\,$skipF)',yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$($labels[$i])':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5"
+                    $gArgs = @('-y', '-v', 'error', '-ss', "$seek", '-i', $TsPath, '-copyts', '-vf', $vf, '-frames:v', '1', '-q:v', '3', $cell)
+                    if (-not (& $runFfmpeg $gArgs 30000) -or -not (Test-Path -LiteralPath $cell) -or (Get-Item -LiteralPath $cell).Length -le 0) {
+                        $grabOk = $false
+                        break
+                    }
+                }
+                if ($grabOk) {
+                    $aArgs = @('-y', '-v', 'error')
+                    foreach ($cell in $cellTmps) { $aArgs += @('-i', $cell) }
+                    $aArgs += @('-filter_complex', ("xstack=inputs=$n`:layout=" + ($layout -join '|') + '[out]'), '-map', '[out]', '-frames:v', '1', '-q:v', '3', $tmp)
+                    if ((& $runFfmpeg $aArgs 60000) -and (Test-Path -LiteralPath $tmp) -and (Get-Item -LiteralPath $tmp).Length -gt 0) {
+                        $done = $true
+                    }
+                }
+            } catch { $done = $false }
         }
-        try { $errRead.Wait(3000) | Out-Null } catch {}
-        if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $tmp) -or (Get-Item -LiteralPath $tmp).Length -le 0) {
-            Debug-Print "⚠️ サムネイル: ffmpeg の生成に失敗しました (ExitCode: $($proc.ExitCode))"
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            return $null
+        if (-not $done) {
+            # フォールバック: 先頭から逐次デコードし、フレーム番号で目的のフレームを抜く。
+            # 最後のマスまでデコードするので時間がかかる (30分番組で数分)。タイムアウトは長めにする
+            if ($seekBroken) {
+                Debug-Print "⚠️ サムネイル: シーク着地ずれを検出、逐次デコードで生成します"
+            } else {
+                Debug-Print "⚠️ サムネイル: 高速生成に失敗、逐次デコードで生成します"
+            }
+            $sel = ($times | ForEach-Object { "eq(n\,{0})" -f [int][math]::Round($_ * $fps) }) -join '+'
+            $scales = @(); $ins = @()
+            $splitLabels = @()
+            for ($i = 0; $i -lt $n; $i++) { $splitLabels += "[s$i]" }
+            $scales += "[0:v]select='$sel',split=$n" + ($splitLabels -join '')
+            for ($i = 0; $i -lt $n; $i++) {
+                $scales += "[s$i]select='eq(n\,$i)',setpts=PTS-STARTPTS,yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$($labels[$i])':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5[c$i]"
+                $ins += "[c$i]"
+            }
+            $fc = ($scales -join ';') + ';' + ($ins -join '') + "xstack=inputs=$n`:layout=" + ($layout -join '|') + '[out]'
+            $ffArgs = @('-y', '-v', 'error', '-i', $TsPath, '-filter_complex', $fc, '-map', '[out]', '-frames:v', '1', '-q:v', '3', $tmp)
+            if ((& $runFfmpeg $ffArgs 900000) -and (Test-Path -LiteralPath $tmp) -and (Get-Item -LiteralPath $tmp).Length -gt 0) {
+                $done = $true
+            }
         }
-        Debug-Print "🖼️ サムネイル生成: $tmp"
-        return $tmp
+        if ($done) {
+            Debug-Print "🖼️ サムネイル生成: $tmp"
+            return $tmp
+        }
+        Debug-Print "⚠️ サムネイル: ffmpeg の生成に失敗しました"
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return $null
     } catch {
         Debug-Print "⚠️ サムネイル生成で例外: $($_.Exception.Message)"
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         return $null
+    } finally {
+        foreach ($cell in $cellTmps) { Remove-Item -LiteralPath $cell -Force -ErrorAction SilentlyContinue }
     }
 }
 
-# 26.11.14 中身のない URL (config.psd1 の初期値 "https://discord.com/api/webhooks/" など) は未設定として扱う
 function Test-WebhookUrl {
     param([string]$Url)
     return ($Url -match '^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+')
