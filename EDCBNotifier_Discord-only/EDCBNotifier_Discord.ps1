@@ -556,13 +556,20 @@ function New-RecThumbnail {
             } catch { $done = $false }
         }
         if (-not $done -and $seekBroken) {
-            # 中速パス: バイトオフセット推定シーク。放送TSはほぼCBRなので、ファイルサイズと
-            # 総時間から目標時刻のバイト位置を推定し、subfile プロトコルで少し手前から読み始める。
-            # -copyts で絶対PTSを保ち、目標PTS以上の最初のフレームを取る。デコード開始が目標の
-            # 10秒以上手前になるので、ウォームアップ (エラー隠蔽ノイズ対策) も兼ねる。
-            # 推定が外れて目標を追い越して着地した場合はマージンを広げて1回だけ再試行し、
-            # それでもダメなら逐次デコードのフォールバックに任せる (2026-11-29 福岡で実測検証:
-            # 推定誤差 -0.4～+2.7秒、1マス約4秒)
+            # 中速パス: バイトオフセット推定シーク。ファイルサイズと総時間から目標時刻の
+            # バイト位置を推定し、subfile プロトコルで少し手前から読み始める。放送TSは局に
+            # より可変ビットレートで推定は外れることがあるが (2026-11-29 長崎 KAB で実測:
+            # 累積平均 14.27Mbps→全体 13.36Mbps、推定誤差 -51秒。ただし手前着地の方向)、
+            # 取るフレームはPTSで選ぶので手前に着地する分には正確さは崩れない。
+            # 各マスは2段階で取る: まずセグメント先頭の1フレームをプローブして実PTSを読み、
+            # 推定位置に近いエポックへ寄せてから、補正したしきい値で本取得する。これは
+            # PTSラップアラウンド対策を兼ねる: 33bit 90kHz のPTSは 95443.72秒で一周し、
+            # 開始PTSが大きいファイルでは途中で巻き戻る (同日 KAB で実測: start 94469.97、
+            # 相対 約974秒で巻き戻り)。巻き戻し後に始まる subfile セグメントでは小さいPTSに
+            # 見えるため、絶対PTSのしきい値では永遠に一致せずタイムアウトする。
+            # セグメント開始が目標より先 (追い越し) ならマージンを広げて1回だけ再試行し、
+            # それでもダメなら逐次デコードのフォールバックに任せる (2026-11-29 福岡で
+            # 実測検証: 推定誤差 -0.4～+2.7秒、1マス約4秒)
             try {
                 $fileSize = (Get-Item -LiteralPath $TsPath).Length
                 $byteOk = $true
@@ -575,20 +582,27 @@ function New-RecThumbnail {
                         $est = [math]::Max(0, $t - $back)
                         $byteOff = [long]([math]::Floor($fileSize * $est / $total / 188) * 188)
                         $sub = "subfile,,start,$byteOff,end,$fileSize,,:$TsPath"
-                        $absT = $startOff + $t
-                        $vf = "showinfo,select='gte(t\,$absT)',yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$($labels[$i])':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5"
+                        # セグメントプローブ: 先頭の1フレームだけデコードし、実PTSを読む
+                        $pArgs = @('-y', '-v', 'info', '-copyts', '-i', $sub, '-vf', 'showinfo', '-frames:v', '1', '-f', 'null', '-')
+                        $pres = & $runFfmpegCap $pArgs 10000
+                        $pm2 = $null
+                        if ($pres.Ok) { $pm2 = [regex]::Match($pres.Err, 'pts_time:([0-9.]+)') }
+                        if (-not $pres.Ok -or -not $pm2.Success) { break }
+                        $segF = [double]$pm2.Groups[1].Value
+                        $relF = $segF - $startOff
+                        # ラップアラウンド補正: 推定位置 $est に一番近いエポックへ寄せる
+                        while (($relF - $est) -gt 2000) { $relF -= 95443.72 }
+                        while (($est - $relF) -gt 2000) { $relF += 95443.72 }
+                        # 追い越しチェック: セグメント開始が目標より先なら次のマージンへ
+                        if ($relF -gt $t + 2) { continue }
+                        $absTarget = $segF + ($t - $relF)
+                        $vf = "showinfo,select='gte(t\,$absTarget)',yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$($labels[$i])':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5"
                         $bArgs = @('-y', '-v', 'info', '-copyts', '-i', $sub, '-vf', $vf, '-frames:v', '1', '-q:v', '3', $cell)
                         $res = & $runFfmpegCap $bArgs 30000
                         if ($res.Ok -and (Test-Path -LiteralPath $cell) -and (Get-Item -LiteralPath $cell).Length -gt 0) {
-                            # 着地チェック: 最初にデコードできたフレームが目標より先なら推定が外れている
-                            $fm2 = [regex]::Match($res.Err, 'pts_time:([0-9.]+)')
-                            if ($fm2.Success -and (([double]$fm2.Groups[1].Value) - $startOff) -gt $t + 2) {
-                                Remove-Item -LiteralPath $cell -Force -ErrorAction SilentlyContinue
-                                continue
-                            }
                             $cellOk = $true
-                            break
                         }
+                        break
                     }
                     if (-not $cellOk) { $byteOk = $false; break }
                 }
