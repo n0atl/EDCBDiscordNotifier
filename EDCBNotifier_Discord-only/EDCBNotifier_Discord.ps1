@@ -426,6 +426,26 @@ function New-RecThumbnail {
         try { $errRead.Wait(3000) | Out-Null } catch {}
         return ($proc.ExitCode -eq 0)
     }
+    # stderr の内容も返す版 (着地チェック付きの実行に使う)
+    $runFfmpegCap = {
+        param([string[]]$FfArgs, [int]$TimeoutMs)
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $FFMPEG_PATH
+        $psi.Arguments = ($FfArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        $errRead = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            return @{ Ok = $false; Err = '' }
+        }
+        try { $errRead.Wait(3000) | Out-Null } catch {}
+        $errTxt = ''
+        try { $errTxt = [string]$errRead.Result } catch {}
+        return @{ Ok = ($proc.ExitCode -eq 0); Err = $errTxt }
+    }
     try {
         # 総再生時間と fps を取得
         $infoText = (& $FFMPEG_PATH -hide_banner -i $TsPath 2>&1 | Out-String)
@@ -436,6 +456,10 @@ function New-RecThumbnail {
         }
         $total = [int]$m.Groups[1].Value * 3600 + [int]$m.Groups[2].Value * 60 + [double]$m.Groups[3].Value
         if ($total -le 0) { return $null }
+        # ストリーム先頭の絶対PTS (バイトオフセット推定シークで使う)
+        $startOff = 0.0
+        $stm = [regex]::Match($infoText, 'Duration: [^,]+, start: ([0-9.]+)')
+        if ($stm.Success) { $startOff = [double]$stm.Groups[1].Value }
         $fps = 29.97
         $fm = [regex]::Match($infoText, '(\d+(?:\.\d+)?) fps')
         if ($fm.Success) { $fps = [double]$fm.Groups[1].Value }
@@ -530,6 +554,53 @@ function New-RecThumbnail {
                     }
                 }
             } catch { $done = $false }
+        }
+        if (-not $done -and $seekBroken) {
+            # 中速パス: バイトオフセット推定シーク。放送TSはほぼCBRなので、ファイルサイズと
+            # 総時間から目標時刻のバイト位置を推定し、subfile プロトコルで少し手前から読み始める。
+            # -copyts で絶対PTSを保ち、目標PTS以上の最初のフレームを取る。デコード開始が目標の
+            # 10秒以上手前になるので、ウォームアップ (エラー隠蔽ノイズ対策) も兼ねる。
+            # 推定が外れて目標を追い越して着地した場合はマージンを広げて1回だけ再試行し、
+            # それでもダメなら逐次デコードのフォールバックに任せる (2026-11-29 福岡で実測検証:
+            # 推定誤差 -0.4～+2.7秒、1マス約4秒)
+            try {
+                $fileSize = (Get-Item -LiteralPath $TsPath).Length
+                $byteOk = $true
+                for ($i = 0; $i -lt $n; $i++) {
+                    $t = $times[$i]
+                    $cell = Join-Path $env:TEMP ("edcb_cell_{0}.jpg" -f [guid]::NewGuid().ToString('N'))
+                    $cellTmps += $cell
+                    $cellOk = $false
+                    foreach ($back in @(15, 45)) {
+                        $est = [math]::Max(0, $t - $back)
+                        $byteOff = [long]([math]::Floor($fileSize * $est / $total / 188) * 188)
+                        $sub = "subfile,,start,$byteOff,end,$fileSize,,:$TsPath"
+                        $absT = $startOff + $t
+                        $vf = "showinfo,select='gte(t\,$absT)',yadif,scale=$w`:$h,setsar=1,drawtext=fontfile='C\:/Windows/Fonts/arial.ttf':text='$($labels[$i])':x=6:y=h-text_h-6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=5"
+                        $bArgs = @('-y', '-v', 'info', '-copyts', '-i', $sub, '-vf', $vf, '-frames:v', '1', '-q:v', '3', $cell)
+                        $res = & $runFfmpegCap $bArgs 30000
+                        if ($res.Ok -and (Test-Path -LiteralPath $cell) -and (Get-Item -LiteralPath $cell).Length -gt 0) {
+                            # 着地チェック: 最初にデコードできたフレームが目標より先なら推定が外れている
+                            $fm2 = [regex]::Match($res.Err, 'pts_time:([0-9.]+)')
+                            if ($fm2.Success -and (([double]$fm2.Groups[1].Value) - $startOff) -gt $t + 2) {
+                                Remove-Item -LiteralPath $cell -Force -ErrorAction SilentlyContinue
+                                continue
+                            }
+                            $cellOk = $true
+                            break
+                        }
+                    }
+                    if (-not $cellOk) { $byteOk = $false; break }
+                }
+                if ($byteOk) {
+                    $aArgs = @('-y', '-v', 'error')
+                    foreach ($cell in $cellTmps) { $aArgs += @('-i', $cell) }
+                    $aArgs += @('-filter_complex', ("xstack=inputs=$n`:layout=" + ($layout -join '|') + '[out]'), '-map', '[out]', '-frames:v', '1', '-q:v', '3', $tmp)
+                    if ((& $runFfmpeg $aArgs 60000) -and (Test-Path -LiteralPath $tmp) -and (Get-Item -LiteralPath $tmp).Length -gt 0) {
+                        $done = $true
+                    }
+                }
+            } catch { }
         }
         if (-not $done) {
             # フォールバック: 先頭から逐次デコードし、フレーム番号で目的のフレームを抜く。
