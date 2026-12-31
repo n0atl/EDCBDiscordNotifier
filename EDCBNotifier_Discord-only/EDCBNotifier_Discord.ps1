@@ -795,7 +795,7 @@ $ENABLE_DROP_MENTION  = $Config.ENABLE_DROP_MENTION
 $ENABLE_ERROR_MENTION = $Config.ENABLE_ERROR_MENTION
 # 録画終了サムネイル (config.psd1 未設定なら既定値を使う)
 $ENABLE_REC_THUMBNAIL = $Config.ENABLE_REC_THUMBNAIL
-if ($null -eq $ENABLE_REC_THUMBNAIL) { $ENABLE_REC_THUMBNAIL = $true }
+if ($null -eq $ENABLE_REC_THUMBNAIL) { $ENABLE_REC_THUMBNAIL = $false }
 $FFMPEG_PATH = $Config.FFMPEG_PATH
 if (-not $FFMPEG_PATH) { $FFMPEG_PATH = 'C:\ffmpeg\ffmpeg.exe' }
 $THUMB_COLS = $Config.THUMB_COLS
@@ -1139,7 +1139,7 @@ if ($mode -eq 'PostRecEnd') {
         if (-not (Test-Path -LiteralPath $t.ConfigPath)) { continue }
         try { $tc = Import-PowerShellDataFile -LiteralPath $t.ConfigPath } catch { continue }
         $thumbEnabled = $tc.ENABLE_REC_THUMBNAIL
-        if ($null -eq $thumbEnabled) { $thumbEnabled = $true }
+        if ($null -eq $thumbEnabled) { $thumbEnabled = $false }
         if (-not $thumbEnabled) { continue }
         $ENABLE_REC_THUMBNAIL = $true
         $FFMPEG_PATH = $tc.FFMPEG_PATH

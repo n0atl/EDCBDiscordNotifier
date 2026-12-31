@@ -22,7 +22,7 @@ EDCB（EpgTimer）の予約・録画状況をDiscordへ通知するPowerShell製
   * 空き容量不足時の警告表示
   * program.txtから番組概要を引用表示
   * 録画失敗時・Drop発生時のメンション通知（設定可能）
-  * 録画サムネイル画像の添付（録画終了時）
+  * 録画サムネイル画像の添付（録画終了時、既定OFF。`config.psd1` で `ENABLE_REC_THUMBNAIL = $true` にすると有効、要ffmpeg）
 
 * フィルタリング
   * 放送局名・番組名による許可/拒否リスト
